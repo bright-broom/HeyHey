@@ -101,7 +101,7 @@ export async function setEventCanceled(db: Db, viewer: Viewer, eventId: string, 
       const people = await tx
         .select({ userId: eventRsvps.userId })
         .from(eventRsvps)
-        .where(and(eq(eventRsvps.eventId, e.id), inArray(eventRsvps.status, ["going", "maybe"])));
+        .where(and(eq(eventRsvps.eventId, e.id), inArray(eventRsvps.status, ["going", "maybe"]), countableRsvp(viewer.id)));
       for (const p of people) await notify(tx, { userId: p.userId, type: "event_canceled", actorId: viewer.id, data: { eventId: e.id, title: e.title } });
     }
   });

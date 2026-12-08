@@ -236,9 +236,15 @@ export async function listFeed(db: Db, viewer: Viewer, opts: { before?: Date | n
     conds.push(matchesSearch(q));
   }
   if (opts.before && !Number.isNaN(opts.before.getTime())) conds.push(lt(posts.createdAt, opts.before));
-  if (opts.groupId) conds.push(eq(posts.groupId, opts.groupId));
+  if (opts.groupId) {
+    if (!z.uuid().safeParse(opts.groupId).success) return { posts: [], nextBefore: null };
+    conds.push(eq(posts.groupId, opts.groupId));
+  }
   if (opts.tag) conds.push(sql`EXISTS (SELECT 1 FROM ${postTags} WHERE ${postTags.postId} = ${posts.id} AND ${postTags.tag} = ${opts.tag})`);
-  if (opts.authorId) conds.push(eq(posts.authorId, opts.authorId));
+  if (opts.authorId) {
+    if (!z.uuid().safeParse(opts.authorId).success) return { posts: [], nextBefore: null };
+    conds.push(eq(posts.authorId, opts.authorId));
+  }
   // ホームのフィードからは、ミュートした人の投稿を外す（プロフィールを開けば見える。検索でも見つかる）
   else if (!q) conds.push(sql`NOT EXISTS (SELECT 1 FROM user_mutes um WHERE um.muter_id = ${viewer.id} AND um.muted_id = ${posts.authorId})`);
   const rows = await db
@@ -498,7 +504,7 @@ export async function toggleReaction(
   type: string,
 ) {
   assertMember(viewer);
-  if (!(type in REACTIONS)) throw invalid("リアクションの種類が正しくありません。");
+  if (!Object.hasOwn(REACTIONS, type)) throw invalid("リアクションの種類が正しくありません。");
   const t = type as ReactionKey;
 
   let postId: string | undefined;

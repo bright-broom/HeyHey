@@ -1,5 +1,6 @@
 import "server-only";
 import { cookies } from "next/headers";
+import { isHttps } from "../lib/env";
 
 export type Flash = { kind: "ok" | "error"; message: string };
 export const FLASH_COOKIE = "kakomi_flash";
@@ -9,6 +10,7 @@ export async function setFlash(kind: Flash["kind"], message: string) {
   (await cookies()).set(FLASH_COOKIE, encodeURIComponent(JSON.stringify({ kind, message })), {
     httpOnly: false,
     sameSite: "lax",
+    secure: isHttps(),
     path: "/",
     maxAge: 30,
   });

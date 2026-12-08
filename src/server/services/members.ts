@@ -1,8 +1,8 @@
 import { and, asc, eq, ilike, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../db/client";
-import { applications, comments, eventRsvps, events, friendships, groupMembers, invitations, media, messages, posts, profiles, sessions, users } from "../db/schema";
-import { forbidden, invalid } from "../lib/errors";
+import { applications, comments, emailTokens, eventRsvps, events, friendships, groupMembers, invitations, loginChallenges, media, messages, mfaRecoveryCodes, posts, profiles, sessions, userMfa, users } from "../db/schema";
+import { AppError, forbidden, invalid } from "../lib/errors";
 import { verifyPassword } from "../lib/password";
 import { assertMember } from "../lib/policy";
 import type { Viewer } from "../lib/viewer";
@@ -12,6 +12,7 @@ import { blockedBetween } from "../lib/visibility";
 import { blockState, isBlockedBy } from "./blocks";
 import { relationship } from "./friends";
 import { ownedGroups } from "./groups";
+import { consume } from "./ratelimit";
 
 /** 会員のプロフィール。承認済み会員（と本人）のものだけ返す */
 export async function getProfile(db: Db, viewer: Viewer, userId: string) {
@@ -128,21 +129,27 @@ export async function searchMembers(db: Db, viewer: Viewer, qRaw = "") {
  */
 export async function withdraw(db: Db, viewer: Viewer, input: { password: string; mode: "delete" | "anonymize" }) {
   assertMember(viewer);
-  // 最後の管理者は退会できない（管理者が 1 人もいなくなるため）
-  if (viewer.role === "admin" || viewer.role === "owner") {
-    const [other] = await db
-      .select({ id: users.id })
-      .from(users)
-      .where(and(eq(users.status, "active"), sql`${users.role} IN ('admin', 'owner')`, sql`${users.id} <> ${viewer.id}`))
-      .limit(1);
-    if (!other) throw forbidden("最後の管理者は退会できません。先にほかの会員を管理者に任命してください。");
+  if (!(await consume(db, `withdraw:${viewer.id}`, 5, 15 * 60))) {
+    throw new AppError("rate_limited", "試行回数が上限に達しました。15 分ほど待ってから再度お試しください。");
   }
   if (input.mode !== "delete" && input.mode !== "anonymize") throw invalid("投稿の扱いを選んでください。");
   const [me] = await db.select().from(users).where(eq(users.id, viewer.id));
-  if (!me || !(await verifyPassword(input.password, me.passwordHash))) throw invalid("パスワードが正しくありません。");
+  if (!me || input.password.length > 200 || !(await verifyPassword(input.password, me.passwordHash))) {
+    throw invalid("パスワードが正しくありません。");
+  }
 
   const filesToRemove: string[] = [];
   await db.transaction(async (tx) => {
+    // 最後の管理者は退会できない（admin.ts の adminChange と同じアドバイザリロックで競合を防ぐ）
+    if (viewer.role === "admin" || viewer.role === "owner") {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(7240001)`);
+      const [other] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.status, "active"), sql`${users.role} IN ('admin', 'owner')`, sql`${users.id} <> ${viewer.id}`))
+        .limit(1);
+      if (!other) throw forbidden("最後の管理者は退会できません。先にほかの会員を管理者に任命してください。");
+    }
     // グループの代表なら、先に移してもらう（閉じたグループも。確認はこのトランザクションの中で）
     const owned = await ownedGroups(tx, viewer.id);
     if (owned.length) throw invalid(`グループ「${owned.join("」「")}」の代表です。先にほかのメンバーへ代表を移してください（閉じたグループは、再開してから移せます）。`);
@@ -182,6 +189,10 @@ export async function withdraw(db: Db, viewer: Viewer, input: { password: string
       })
       .where(eq(users.id, viewer.id));
     await tx.delete(sessions).where(eq(sessions.userId, viewer.id));
+    await tx.delete(loginChallenges).where(eq(loginChallenges.userId, viewer.id));
+    await tx.delete(mfaRecoveryCodes).where(eq(mfaRecoveryCodes.userId, viewer.id));
+    await tx.delete(userMfa).where(eq(userMfa.userId, viewer.id));
+    await tx.delete(emailTokens).where(eq(emailTokens.userId, viewer.id));
     await audit(tx, { actorId: viewer.id, action: "user.withdraw", targetType: "user", targetId: viewer.id, meta: { mode: input.mode } });
   });
   await Promise.all(filesToRemove.map(removeStoredFile));
