@@ -5,14 +5,16 @@ import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { Db } from "@/server/db/client";
 import { media, notifications, users } from "@/server/db/schema";
+import { Mp4Error, stripMp4Metadata } from "@/server/lib/mp4";
 import { safeLocalPath } from "@/server/lib/redirect";
 import { setInviteQuota, suspendUser } from "@/server/services/admin";
+import { changePassword, login, register, userFromSession } from "@/server/services/auth";
 import { requestFriend, respondFriend, removeFriend } from "@/server/services/friends";
 import { createInvitation, revokeInvitation } from "@/server/services/invites";
 import { listNotifications, unreadCount } from "@/server/services/notifications";
-import { addComment, createPost, deletePost, toggleReaction } from "@/server/services/posts";
+import { addComment, createPost, deletePost, listFeed, toggleReaction } from "@/server/services/posts";
 import { createReport, resolveCase } from "@/server/services/reports";
-import { befriend, db, makeUser, rawPost } from "./helpers";
+import { befriend, db, makeUser, PASSWORD, rawPost } from "./helpers";
 
 /** 独立したセキュリティレビューの指摘ごとの回帰テスト */
 let d: Db;
@@ -116,5 +118,81 @@ describe("画像の後始末", () => {
     await deletePost(d, a.viewer, id);
     expect(fs.existsSync(file)).toBe(false);
     expect(await d.select().from(media).where(eq(media.postId, id))).toHaveLength(0);
+  });
+});
+
+describe("セッション固定・パスワード変更・プロトタイプ汚染・MP4 DoS の回帰テスト", () => {
+  it("未確認アカウントを再利用した再登録で、以前のセッションは破棄される", async () => {
+    const admin = await makeUser(d, { role: "admin" });
+    const email = `pre-takeover-${Date.now()}@example.com`;
+    const first = await createInvitation(d, admin.viewer, {});
+    const reg1 = await register(
+      d,
+      { token: first.token, email, password: PASSWORD, displayName: "先取り", fullName: "先取り 太郎", affiliation: "", relationship: "知人", introduction: "よろしく" },
+      { ip: "10.9.0.1" },
+    );
+    expect(reg1.userId).toBeTruthy();
+    const loggedIn = await login(d, { email, password: PASSWORD, ip: "10.9.0.1" });
+    expect(loggedIn.ok).toBe(true);
+    if (loggedIn.ok !== true) return;
+    expect(await userFromSession(d, loggedIn.token)).not.toBeNull();
+
+    // 25 時間後に本人が別の招待で再登録
+    await d.update(users).set({ updatedAt: new Date(Date.now() - 25 * 3600_000) }).where(eq(users.id, reg1.userId!));
+    const second = await createInvitation(d, admin.viewer, {});
+    await register(
+      d,
+      { token: second.token, email, password: "victim-new-password-123", displayName: "本人", fullName: "本人 花子", affiliation: "", relationship: "同僚", introduction: "よろしく" },
+      { ip: "10.9.0.2" },
+    );
+    expect(await userFromSession(d, loggedIn.token)).toBeNull();
+  });
+
+  it("in 演算子のプロトタイプ汚染（toString 等）を拒否し、不正 UUID でのフィード検索も 500 にしない", async () => {
+    const a = await makeUser(d);
+    const p = await rawPost(d, a.user.id);
+    await expect(toggleReaction(d, a.viewer, { postId: p.id }, "toString")).rejects.toMatchObject({ code: "invalid" });
+    await expect(toggleReaction(d, a.viewer, { postId: p.id }, "constructor")).rejects.toMatchObject({ code: "invalid" });
+    expect(await listFeed(d, a.viewer, { groupId: "not-a-uuid" })).toEqual({ posts: [], nextBefore: null });
+    expect(await listFeed(d, a.viewer, { authorId: "not-a-uuid" })).toEqual({ posts: [], nextBefore: null });
+  });
+
+  it("changePassword は長さ上限とレート制限を守る", async () => {
+    const u = await makeUser(d);
+    await expect(changePassword(d, u.user.id, PASSWORD, "a".repeat(201))).rejects.toMatchObject({ code: "invalid" });
+    for (let i = 0; i < 4; i++) {
+      await expect(changePassword(d, u.user.id, "wrong-password-123", "new-password-123")).rejects.toMatchObject({ code: "invalid" });
+    }
+    await expect(changePassword(d, u.user.id, PASSWORD, "new-password-123")).rejects.toMatchObject({ code: "rate_limited" });
+  });
+
+  it("壊れた MP4 や極端なサンプル数の MP4 はハング・RangeError せず Mp4Error になる", () => {
+    const box = (type: string, body: Buffer) => {
+      const h = Buffer.alloc(8);
+      h.writeUInt32BE(8 + body.length, 0);
+      h.write(type, 4, "latin1");
+      return Buffer.concat([h, body]);
+    };
+    const ftyp = box("ftyp", Buffer.from("isom\0\0\0\0"));
+    const hdlr = box("hdlr", Buffer.concat([Buffer.alloc(8), Buffer.from("meta"), Buffer.alloc(4)]));
+    // 1) 切り詰められた stsz
+    const brokenStbl = box("stbl", Buffer.concat([box("stsz", Buffer.alloc(2)), box("stsc", Buffer.alloc(8)), box("stco", Buffer.alloc(8))]));
+    const mp4Trunc = Buffer.concat([ftyp, box("moov", box("trak", box("mdia", Buffer.concat([hdlr, box("minf", brokenStbl)]))))]);
+    expect(() => stripMp4Metadata(mp4Trunc)).toThrow(Mp4Error);
+
+    // 2) fixed=1, count=1_000_000_000 で巨大ループを狙う細工
+    const stszBody = Buffer.alloc(12);
+    stszBody.writeUInt32BE(1, 4); // fixed = 1
+    stszBody.writeUInt32BE(1_000_000_000, 8); // count = 1e9
+    const stscBody = Buffer.alloc(20);
+    stscBody.writeUInt32BE(1, 4); // runs = 1
+    stscBody.writeUInt32BE(1, 8); // first_chunk = 1
+    stscBody.writeUInt32BE(1_000_000_000, 12); // samples_per_chunk = 1e9
+    const stcoBody = Buffer.alloc(12);
+    stcoBody.writeUInt32BE(1, 4); // chunks = 1
+    stcoBody.writeUInt32BE(0, 8); // offset = 0
+    const dosStbl = box("stbl", Buffer.concat([box("stsz", stszBody), box("stsc", stscBody), box("stco", stcoBody)]));
+    const mp4Dos = Buffer.concat([ftyp, box("moov", box("trak", box("mdia", Buffer.concat([hdlr, box("minf", dosStbl)]))))]);
+    expect(() => stripMp4Metadata(mp4Dos)).toThrow(Mp4Error);
   });
 });

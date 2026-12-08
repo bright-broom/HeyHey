@@ -167,7 +167,7 @@ export async function checkSecondFactor(db: DbOrTx, userId: string, input: strin
   const [mfa] = await db.select().from(userMfa).where(eq(userMfa.userId, userId));
   if (!mfa) return null;
   const trimmed = input.trim();
-  if (/^\d[\d\s]*$/.test(trimmed)) {
+  if (/^\d{6}$/.test(trimmed.replace(/\s/g, ""))) {
     const step = verifyTotp(open(mfa.secretEnc, sealAad(userId)), trimmed, { afterStep: mfa.lastUsedStep });
     if (step === null) return null;
     const [ok] = await db

@@ -172,7 +172,7 @@ export async function resolveCase(
   input: { targetType: TargetType; targetId: string; resolution: string; note?: string },
 ) {
   assertAdmin(viewer);
-  if (!(input.resolution in RESOLUTIONS)) throw invalid("処理内容を選んでください。");
+  if (!Object.hasOwn(RESOLUTIONS, input.resolution)) throw invalid("処理内容を選んでください。");
   const resolution = input.resolution as keyof typeof RESOLUTIONS;
   const note = (input.note ?? "").trim().slice(0, 500);
   if (resolution === "suspended" && !note) throw invalid("停止する場合は理由を入力してください。");

@@ -92,16 +92,26 @@ export async function login(db: Db, input: { email: string; password: string; ip
   const keyAccount = `login:acct:${email}`;
   const keyIp = `login:ip:${input.ip}`;
 
+  // ロック中は重い scrypt を走らせずに即座に断る（IP ロック中のパスワードスプレーも防ぐ）
+  if (
+    (await isLocked(db, keyIp, LOGIN_FAIL_LIMIT * 4, LOGIN_WINDOW_SEC)) ||
+    (await isLocked(db, keyAccount, LOGIN_FAIL_LIMIT, LOGIN_WINDOW_SEC))
+  ) {
+    return { ok: false, reason: "rate_limited" };
+  }
+
   const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
-  const passwordOk = user ? await verifyPassword(input.password, user.passwordHash) : (await burnPasswordCheck(input.password), false);
+  // 極端に長いパスワードで scrypt / NFKC に負荷をかけさせない
+  const passwordOk =
+    input.password.length <= 200 && user
+      ? await verifyPassword(input.password, user.passwordHash)
+      : (await burnPasswordCheck(input.password.slice(0, 200)), false);
 
   if (!passwordOk) {
     const accountOk = await consume(db, keyAccount, LOGIN_FAIL_LIMIT, LOGIN_WINDOW_SEC);
     const ipOk = await consume(db, keyIp, LOGIN_FAIL_LIMIT * 4, LOGIN_WINDOW_SEC);
     return { ok: false, reason: accountOk && ipOk ? "invalid" : "rate_limited" };
   }
-  // 正しいパスワードでも、ロック中なら通さない（総当たりの最後の 1 回を成功させない）
-  if (await isLocked(db, keyAccount, LOGIN_FAIL_LIMIT, LOGIN_WINDOW_SEC)) return { ok: false, reason: "rate_limited" };
 
   const blocked = statusFailure(user!);
   if (blocked) return blocked;
@@ -262,6 +272,10 @@ export async function register(db: Db, raw: RegisterInput, ctx: { ip: string }):
           updatedAt: new Date(),
         })
         .where(eq(users.id, existing.id));
+      // 再利用前に古いセッション・ログインチャレンジを必ず破棄する
+      // （未確認状態で先にログインされていたセッションで、本人の登録・承認後に乗っ取られるのを防ぐ）
+      await deleteUserSessions(tx, existing.id);
+      await tx.delete(loginChallenges).where(eq(loginChallenges.userId, existing.id));
       await tx.update(emailTokens).set({ usedAt: new Date() }).where(and(eq(emailTokens.userId, existing.id), isNull(emailTokens.usedAt)));
       await tx.delete(applications).where(and(eq(applications.userId, existing.id), inArray(applications.status, ["pending", "on_hold"])));
       userId = existing.id;
@@ -463,11 +477,20 @@ export async function acceptTerms(db: Db, userId: string): Promise<void> {
 }
 
 export async function changePassword(db: Db, userId: string, current: string, next: string): Promise<void> {
-  const [u] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-  if (!u || !(await verifyPassword(current, u.passwordHash))) throw invalid("現在のパスワードが正しくありません。");
+  if (!(await consume(db, `pwchange:${userId}`, LOGIN_FAIL_LIMIT, LOGIN_WINDOW_SEC))) {
+    throw new AppError("rate_limited", "試行回数が上限に達しました。15 分ほど待ってから再度お試しください。");
+  }
   if (next.length < PASSWORD_MIN) throw invalid(`パスワードは ${PASSWORD_MIN} 文字以上にしてください。`);
+  if (next.length > 200) throw invalid("パスワードが長すぎます。");
+  const [u] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!u || current.length > 200 || !(await verifyPassword(current, u.passwordHash))) {
+    throw invalid("現在のパスワードが正しくありません。");
+  }
+  const passwordHash = await hashPassword(next);
   await db.transaction(async (tx) => {
-    await tx.update(users).set({ passwordHash: await hashPassword(next), updatedAt: new Date() }).where(eq(users.id, userId));
+    await tx.update(users).set({ passwordHash, updatedAt: new Date() }).where(eq(users.id, userId));
     await deleteUserSessions(tx, userId);
+    await tx.delete(loginChallenges).where(eq(loginChallenges.userId, userId));
+    await audit(tx, { actorId: userId, action: "user.password_change", targetType: "user", targetId: userId });
   });
 }

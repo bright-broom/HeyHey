@@ -61,33 +61,48 @@ function blankSamples(buf: Buffer, stbl: Box) {
   const stco = child(buf, stbl, "stco") ?? child(buf, stbl, "co64");
   if (!stsz || !stsc || !stco) throw new Mp4Error("missing sample table");
   const at = (b: Box) => b.start + b.header + 4; // version・flags の後
+  if (at(stsz) + 8 > stsz.end || at(stco) + 4 > stco.end || at(stsc) + 4 > stsc.end) {
+    throw new Mp4Error("broken sample table");
+  }
   // サンプルの大きさ
   const fixed = buf.readUInt32BE(at(stsz));
   const count = buf.readUInt32BE(at(stsz) + 4);
-  const sizeOf = (i: number) => (fixed ? fixed : buf.readUInt32BE(at(stsz) + 8 + i * 4));
   // chunk の位置
   const chunks = buf.readUInt32BE(at(stco));
   const wide = stco.type === "co64";
-  const offsetOf = (i: number) => (wide ? Number(buf.readBigUInt64BE(at(stco) + 4 + i * 8)) : buf.readUInt32BE(at(stco) + 4 + i * 4));
   // chunk ごとのサンプル数（first_chunk は 1 始まり）
   const runs = buf.readUInt32BE(at(stsc));
-  const perChunk = (c: number) => {
-    let n = 0;
-    for (let r = 0; r < runs; r++) {
-      const first = buf.readUInt32BE(at(stsc) + 4 + r * 12);
-      if (first - 1 > c) break;
-      n = buf.readUInt32BE(at(stsc) + 4 + r * 12 + 4);
-    }
-    return n;
-  };
   if (!fixed && at(stsz) + 8 + count * 4 > stsz.end) throw new Mp4Error("broken stsz");
-  if (at(stco) + 4 + chunks * (wide ? 8 : 4) > stco.end || at(stsc) + 4 + runs * 12 > stsc.end) throw new Mp4Error("broken chunk table");
+  if (at(stco) + 4 + chunks * (wide ? 8 : 4) > stco.end || at(stsc) + 4 + runs * 12 > stsc.end) {
+    throw new Mp4Error("broken chunk table");
+  }
+  const offsetOf = (i: number) => {
+    if (!wide) return buf.readUInt32BE(at(stco) + 4 + i * 4);
+    const big = buf.readBigUInt64BE(at(stco) + 4 + i * 8);
+    if (big > BigInt(buf.length)) throw new Mp4Error("sample out of range");
+    return Number(big);
+  };
   let sample = 0;
+  let runIdx = 0;
+  let samplesPerChunk = 0;
   for (let c = 0; c < chunks && sample < count; c++) {
+    while (runIdx < runs) {
+      const first = buf.readUInt32BE(at(stsc) + 4 + runIdx * 12);
+      if (first === 0) throw new Mp4Error("broken stsc");
+      if (first - 1 > c) break;
+      samplesPerChunk = buf.readUInt32BE(at(stsc) + 4 + runIdx * 12 + 4);
+      runIdx++;
+    }
+    const take = Math.min(samplesPerChunk, count - sample);
     let len = 0;
-    for (let k = perChunk(c); k > 0 && sample < count; k--) len += sizeOf(sample++);
+    if (fixed > 0) {
+      len = take * fixed;
+      sample += take;
+    } else {
+      for (let k = 0; k < take; k++) len += buf.readUInt32BE(at(stsz) + 8 + sample++ * 4);
+    }
     const off = offsetOf(c);
-    if (off < 0 || off + len > buf.length) throw new Mp4Error("sample out of range");
+    if (off < 0 || len < 0 || off + len > buf.length) throw new Mp4Error("sample out of range");
     buf.fill(0, off, off + len);
   }
 }
@@ -106,7 +121,10 @@ export function stripMp4Metadata(buf: Buffer): Buffer {
       const mdia = child(buf, b, "mdia");
       const hdlr = mdia && child(buf, mdia, "hdlr");
       // hdlr：version・flags（4）＋ pre_defined（4）の後に handler_type
-      const handler = hdlr ? buf.toString("latin1", hdlr.start + hdlr.header + 8, hdlr.start + hdlr.header + 12) : "";
+      const handler =
+        hdlr && hdlr.start + hdlr.header + 12 <= hdlr.end
+          ? buf.toString("latin1", hdlr.start + hdlr.header + 8, hdlr.start + hdlr.header + 12)
+          : "";
       if (handler !== "vide" && handler !== "soun") {
         const stbl = mdia && child(buf, mdia, "minf") && child(buf, child(buf, mdia, "minf")!, "stbl");
         if (stbl) blankSamples(buf, stbl);

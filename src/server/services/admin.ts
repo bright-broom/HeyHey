@@ -78,7 +78,7 @@ type Decision =
 export async function decideApplication(db: Db, viewer: Viewer, applicationId: string, d: Decision) {
   assertAdmin(viewer);
   if (!z.uuid().safeParse(applicationId).success) throw notFound("申請が見つかりません。");
-  if (d.kind === "reject" && !(d.reasonKey in REJECT_REASONS)) throw invalid("却下理由を選んでください。");
+  if (d.kind === "reject" && !Object.hasOwn(REJECT_REASONS, d.reasonKey)) throw invalid("却下理由を選んでください。");
   const note = (("note" in d && d.note) || "").trim().slice(0, 500);
 
   const mail = await db.transaction(async (tx) => {
